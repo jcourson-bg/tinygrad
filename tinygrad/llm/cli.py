@@ -114,8 +114,8 @@ class Handler(HTTPRequestHandler):
     if self.path == "/v1/models": self.send_data(json.dumps({"object":"list","data":[{"id":self.server.model_name,"object":"model"}]}).encode())
     else: self.send_data((pathlib.Path(__file__).parent / "chat.html").read_bytes(), content_type="text/html")
   def run_model(self, ids:list[int], model_name:str, include_usage=False, max_tokens:int|None=None, temperature:float=0.0):
-    model, tok = self.server.model, self.server.tok
-    cache_start_pos = model.get_start_pos(ids)
+    model, tok, draft, gamma = self.server.model, self.server.tok, self.server.draft, self.server.gamma
+    cache_start_pos = model.get_start_pos(ids) if draft is None else 0
     stderr_log(f"{self.path}  {colored('--', 'BLACK')}  "
                f"in:{colored(f'{cache_start_pos:5d}', 'green')} +{len(ids)-cache_start_pos:5d}  {colored('--', 'BLACK')}  ")
     tmpl = {"id":f"chatcmpl-{uuid.uuid4().hex[:24]}", "object":"chat.completion.chunk", "created":int(time.time()), "model":model_name}
@@ -124,7 +124,8 @@ class Handler(HTTPRequestHandler):
     finish_reason = "stop"
     st = time.perf_counter()
     dec = tok.stream_decoder()
-    for next_id in model.generate(ids, temperature=temperature):
+    gen = model.spec_generate(draft, ids, gamma=gamma, temperature=temperature) if draft is not None else model.generate(ids, temperature=temperature)
+    for next_id in gen:
       if len(out) == 0: stderr_log(f"prefill:{(len(ids)-cache_start_pos)/((pt:=time.perf_counter())-st):4.0f} tok/s  {colored('--', 'BLACK')}  ")
       if tok.is_end(next_id): break
       out.append(next_id)
@@ -177,8 +178,9 @@ class Handler(HTTPRequestHandler):
       raise RuntimeError(f"unhandled path {self.path}")
 
 class LLMServer(TCPServerWithReuse):
-  def __init__(self, server_address:tuple, model:Transformer, model_name:str, tok:SimpleTokenizer):
-    self.model, self.model_name, self.tok = model, model_name, tok
+  def __init__(self, server_address:tuple, model:Transformer, model_name:str, tok:SimpleTokenizer,
+               draft:Transformer|None=None, gamma:int=4):
+    self.model, self.model_name, self.tok, self.draft, self.gamma = model, model_name, tok, draft, gamma
     super().__init__(server_address, Handler)
 
 def main():
@@ -188,6 +190,8 @@ def main():
   parser.add_argument("--serve", nargs='?', type=int, const=8000, metavar="PORT", help="Run OpenAI compatible API (optional port, default 8000)")
   parser.add_argument("--warmup", action="store_true", help="warmup the JIT")
   parser.add_argument("--benchmark", nargs='?', type=int, const=20, metavar="COUNT", help="Benchmark tok/s (optional count, default 20)")
+  parser.add_argument("--draft", default=None, help="Draft model for speculative decoding (model name or path); must share vocab with --model")
+  parser.add_argument("--gamma", type=int, default=4, help="Tokens drafted per spec-decoding step (only used with --draft)")
   args = parser.parse_args()
 
   # load the model
@@ -199,18 +203,26 @@ def main():
   # get tokenizer
   tok = SimpleTokenizer.from_gguf_kv(kv)
 
+  # optionally load the draft model for speculative decoding
+  draft = None
+  if args.draft:
+    draft, _ = Transformer.from_gguf(fetch(models.get(args.draft, args.draft)), args.max_context)
+    print(f"using draft \"{args.draft}\" with {sum(x.numel() for x in nn.state.get_parameters(draft)):,} params, gamma={args.gamma}")
+
+  def _gen(ids, **kw): return model.spec_generate(draft, ids, gamma=args.gamma, **kw) if draft is not None else model.generate(ids, **kw)
+
   # warmup the JIT
   if args.warmup or args.serve:
     # run 2 tokens through the model twice to capture the JIT before serving
     with Context(DEBUG=max(DEBUG.value, 1)):
-      for _ in range(2): list(zip(range(2), model.generate([0])))
+      for _ in range(2): list(zip(range(2), _gen([0])))
 
   # start server
-  if args.serve: LLMServer(('', args.serve), model, model_name, tok).serve_forever()
+  if args.serve: LLMServer(('', args.serve), model, model_name, tok, draft=draft, gamma=args.gamma).serve_forever()
 
   # do benchmark
   if args.benchmark is not None:
-    gen = model.generate(toks:=[tok.bos_id or 0])
+    gen = _gen(toks:=[tok.bos_id or 0])
     for _ in range(args.benchmark):
       GlobalCounters.reset()
       with Timing(on_exit=lambda x: f", {1e9/x:6.2f} tok/s, {GlobalCounters.global_mem/x:7.2f} GB/s,"
@@ -226,7 +238,7 @@ def main():
     except EOFError:
       break
     dec = tok.stream_decoder()
-    for next_id in model.generate(ids):
+    for next_id in _gen(ids):
       sys.stdout.write(dec(next_id) if not tok.is_end(next_id) else dec() + "\n\n")
       sys.stdout.flush()
       if tok.is_end(next_id): break

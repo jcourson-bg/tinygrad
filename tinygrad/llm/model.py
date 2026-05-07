@@ -1,5 +1,5 @@
 from __future__ import annotations
-import functools, itertools, pathlib
+import functools, itertools, pathlib, random
 from dataclasses import dataclass, replace
 from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function
 from tinygrad.llm.gguf import gguf_load
@@ -315,6 +315,13 @@ class Transformer:
     # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
     return (logits / temperature.maximum(1e-12) - (Tensor.rand_like(logits).maximum(1e-12).log().neg()).log()).argmax(-1, keepdim=True)
 
+  def forward_probs(self, tokens:Tensor, start_pos:int|UOp, temperature:Tensor) -> Tensor:
+    # all-position standardized distribution; at temp=0 the softmax collapses to one-hot at argmax (Section 2.2)
+    x = self.token_embd(tokens).float()
+    for block in self.blk: x = block(x, start_pos)
+    logits = self.output(self.output_norm(x)).float()
+    return (logits / temperature.maximum(1e-6)).softmax(-1)
+
   def __call__(self, tokens:Tensor, start_pos:int|UOp, temperature:Tensor) -> Tensor:
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), start_pos, temperature)
 
@@ -412,3 +419,79 @@ class Transformer:
       tokens.append(int(out.item()))
       self._cached_tokens = tokens[:-1]
       yield tokens[-1]
+
+  def spec_generate(self, draft:Transformer, tokens:list[int], gamma:int=4, temperature:float=0.0, chunk_size:int=32):
+    """Speculative decoding (Leviathan et al. 2023, arXiv:2211.17192). `self` is the target Mp; `draft` is Mq.
+
+    Each step drafts gamma tokens autoregressively from Mq, then runs Mp once on gamma+1 positions to verify them
+    in parallel. Accepted prefix is kept, the first rejected token is replaced by a sample from norm(max(0, p-q)).
+    Output distribution matches sampling from Mp alone. Both models must share the vocabulary."""
+    target_vocab, draft_vocab = self.token_embd.weight.shape[0], draft.token_embd.weight.shape[0]
+    assert target_vocab == draft_vocab, f"draft vocab {draft_vocab} != target vocab {target_vocab}"
+    assert gamma >= 1
+    assert not self.has_recurrent_block and not draft.has_recurrent_block, "spec_generate doesn't support recurrent blocks"
+
+    tokens = list(tokens)
+    temp = Tensor(temperature).contiguous()
+    target_cached_len, draft_cached_len = 0, 0
+    # local JITs scoped to this call; gamma sets the verify shape and would conflict with the model-level JITs across calls
+    target_catchup, draft_catchup = TinyJit(self.forward), TinyJit(draft.forward)
+    verify_jit, draft_rollout = TinyJit(self.forward_probs), TinyJit(draft.forward_probs)
+
+    def _catch_up(jit, cached_len:int, target_pos:int) -> int:
+      while cached_len < target_pos:
+        n = min(chunk_size, target_pos - cached_len)
+        t_in = Tensor([tokens[cached_len:cached_len+n]], dtype="int32").contiguous()
+        _ = jit(t_in, cached_len, temp).realize()
+        cached_len += n
+      return cached_len
+
+    while len(tokens) < self.max_context:
+      N, last_tok = len(tokens), tokens[-1]
+      # ensure both caches are valid for positions [0..N-2]; we'll re-feed tokens[N-1] in this step
+      target_cached_len = _catch_up(target_catchup, target_cached_len, N - 1)
+      draft_cached_len = _catch_up(draft_catchup, draft_cached_len, N - 1)
+
+      # draft gamma tokens autoregressively from Mq, capturing q_i distributions
+      drafts:list[int] = []
+      draft_dists:list[Tensor] = []
+      prev_tok, prev_pos = last_tok, N - 1
+      for _ in range(gamma):
+        t_in = Tensor([[prev_tok]], dtype="int32").contiguous()
+        q_dist = draft_rollout(t_in, prev_pos, temp).realize()[0, 0]  # (V,)
+        d_i = int(q_dist.multinomial().item())
+        drafts.append(d_i); draft_dists.append(q_dist)
+        prev_tok, prev_pos = d_i, prev_pos + 1
+
+      # verify with Mp: feed [last_tok, d_1..d_gamma] at start_pos=N-1, T=gamma+1; output is (1, gamma+1, V)
+      v_in = Tensor([[last_tok] + drafts], dtype="int32").contiguous()
+      p_probs = verify_jit(v_in, N - 1, temp).realize()  # p_probs[0, i, :] predicts position N+i
+
+      # Algorithm 1 acceptance loop: accept x_i if r * q_i(x_i) <= p_i(x_i)
+      n = 0
+      for i in range(gamma):
+        d_i = drafts[i]
+        p_i_d = float(p_probs[0, i, d_i].item())
+        q_i_d = float(draft_dists[i][d_i].item())
+        if q_i_d > 0 and random.random() * q_i_d <= p_i_d: n += 1
+        else: break
+
+      # sample one extra token: from p_{gamma+1} if all accepted, else from norm(max(0, p_{n+1} - q_{n+1}))
+      if n == gamma:
+        d_acc = int(p_probs[0, gamma, :].multinomial().item())
+      else:
+        adj = (p_probs[0, n, :] - draft_dists[n]).maximum(0.0)
+        adj = adj / adj.sum().maximum(1e-12)
+        d_acc = int(adj.multinomial().item())
+
+      new_tokens = drafts[:n] + [d_acc]
+      tokens.extend(new_tokens)
+
+      # update cached lengths from cache writes during this step:
+      #   target wrote positions [N-1..N+gamma-1] (input: last_tok, d_1..d_gamma)
+      #   draft wrote positions [N-1..N+gamma-2]  (input: last_tok, d_1..d_{gamma-1})
+      # cache is valid only where contents match the new token sequence
+      target_cached_len = N + gamma if n == gamma else N + n
+      draft_cached_len = N + gamma - 1 if n == gamma else N + n
+
+      for t in new_tokens: yield t
